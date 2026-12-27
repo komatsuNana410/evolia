@@ -15,6 +15,7 @@ internal data class WorkspaceReview(
     val trials: List<TrialEvidence> = emptyList(),
     val evidence: Map<String, String> = emptyMap(),
     val differences: Map<String, Set<CaseChange>> = emptyMap(),
+    val obsoleteHints: Map<String, String> = emptyMap(),
     val simulated: Set<String> = emptySet(),
     val runs: List<String>, val privateTest: PrivateToolTest? = null, val id: String = UUID.randomUUID().toString(),
 ) {
@@ -98,7 +99,26 @@ internal data class ReviewReceipt(
     val owner: WorkspaceOwner, val draft: String, val rev: Long, val request: String, val op: String,
     val candidate: String, val appId: String, val version: String, val state: String,
     val availability: String? = null,
+    val completedAtMs: Long? = null,
 )
+
+/** A one-shot notification for the originating chat, never a capability. Only machine
+ * codes and host-generated IDs can cross into the message sent by an explicit user action. */
+internal data class DevelopmentNotice(
+    val owner: WorkspaceOwner, val epoch: Long, val request: String, val op: String,
+    val state: String, val atMs: Long, val rev: Long? = null, val availability: String? = null,
+) {
+    val canAutoSend get() = state in setOf("installed", "verified", "viewed", "declined", "assertion_failed")
+
+    fun payload() = buildJsonObject {
+        put("op", op)
+        put("request_id", request)
+        put("state", state)
+        put("completed_at_ms", atMs)
+        rev?.let { put("rev", it) }
+        availability?.let { put("availability_at_install", it) }
+    }.toString()
+}
 
 internal fun WorkspaceReview.receipt(state: String, availability: String? = null) =
     ReviewReceipt(task.owner, draft, index.rev, id, operation, index.id, index.appId, index.version, state, availability)

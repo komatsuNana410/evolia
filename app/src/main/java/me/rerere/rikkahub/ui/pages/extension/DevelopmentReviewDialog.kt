@@ -30,6 +30,9 @@ import kotlin.uuid.Uuid
 internal fun DevelopmentReviewDialog(
     conversation: Uuid,
     onFeedback: ((String) -> Boolean)? = null,
+    userAnchor: Uuid? = null,
+    canContinue: Boolean = true,
+    onContinue: (suspend (DevelopmentNotice, String, () -> Boolean) -> Boolean)? = null,
     permitted: (WorkspaceOwner, Long) -> Boolean,
 ) {
     val store = koinInject<SettingsStore>()
@@ -39,6 +42,9 @@ internal fun DevelopmentReviewDialog(
     val exports by workspace.exports.collectAsStateWithLifecycle()
     val pending = exports[WorkspaceOwner(grant.mainId.toString(), conversation.toString())]
     val scope = rememberCoroutineScope()
+    // Never carry the opt-in across a new user message, chat, grant or process restart.
+    var autoRequest by remember(conversation, grant.epoch, userAnchor) { mutableStateOf<String?>(null) }
+    val notices by workspace.notices.collectAsStateWithLifecycle()
     var viewed by remember(conversation, grant.epoch) { mutableStateOf<WorkspaceReview?>(null) }
     val feedback by rememberUpdatedState(onFeedback)
     val currentConversation by rememberUpdatedState(conversation)
@@ -66,6 +72,19 @@ internal fun DevelopmentReviewDialog(
         it.task.owner.conversation == conversation.toString() && it.epoch == grant.epoch && permitted(it.task.owner, it.epoch)
     }
     if (review == null) {
+        val notice = notices.lastOrNull {
+            it.owner.conversation == conversation.toString() && it.epoch == grant.epoch && permitted(it.owner, it.epoch)
+        }
+        if (notice != null && onContinue != null) key(notice.request) {
+            DecisionBar(notice, canContinue, autoRequest == notice.request && notice.canAutoSend,
+                dismiss = { workspace.takeNotice(notice) },
+                send = { text ->
+                    autoRequest = null
+                    scope.launch {
+                        onContinue(notice, text) { permitted(notice.owner, notice.epoch) && workspace.takeNotice(notice) }
+                    }
+                })
+        }
         val previous = viewed ?: return
         if (onFeedback == null || !permitted(previous.task.owner, previous.epoch)) return
         var checking by remember(previous.id) { mutableStateOf(false) }
@@ -102,9 +121,48 @@ internal fun DevelopmentReviewDialog(
     LaunchedEffect(review.id) { viewed = null }
     val owner = store.settingsFlow.value.assistants.singleOrNull { it.id == grant.mainId } ?: return
     key(review.id) {
-        ReviewContent(review, workspace, store, owner, scope, onViewed = {
+        ReviewContent(review, workspace, store, owner, scope,
+            autoSend = autoRequest == review.id,
+            setAutoSend = if (onContinue == null) null else { enabled ->
+                autoRequest = if (enabled) review.id else null
+            }, onViewed = {
             if (permitted(it.task.owner, it.epoch)) viewed = it
         }) { permitted(it.task.owner, it.epoch) }
+    }
+}
+
+@Composable
+private fun DecisionBar(
+    notice: DevelopmentNotice, canContinue: Boolean, auto: Boolean, dismiss: () -> Unit, send: (String) -> Unit,
+) {
+    val summary = stringResource(when (notice.state) {
+        "installed" -> R.string.extension_decision_installed
+        "exported" -> R.string.extension_toast_export_success
+        "viewed" -> R.string.extension_decision_viewed
+        "approved" -> R.string.extension_decision_approved
+        "declined", "cancelled" -> R.string.extension_decision_declined
+        "verified" -> R.string.extension_trial_done
+        "expired", "revoked" -> R.string.extension_trial_expired
+        "outcome_unknown" -> R.string.extension_decision_unknown
+        else -> R.string.extension_decision_incomplete
+    })
+    val time = android.text.format.DateFormat.getTimeFormat(LocalContext.current).format(java.util.Date(notice.atMs))
+    val message = stringResource(R.string.extension_decision_message, summary, notice.payload())
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val state by lifecycle.currentStateFlow.collectAsState()
+    val ready = canContinue && state.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+    LaunchedEffect(notice.request) {
+        delay((notice.atMs + WorkspaceService.DECISION_TTL_MS - System.currentTimeMillis()).coerceAtLeast(0L))
+        dismiss()
+    }
+    LaunchedEffect(auto, ready) { if (auto && ready) send(message) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(R.string.extension_decision_summary, summary, time), Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall)
+        TextButton(enabled = ready, onClick = { send(message) }) {
+            Text(stringResource(R.string.extension_decision_send))
+        }
+        TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) }
     }
 }
 
@@ -112,6 +170,7 @@ internal fun DevelopmentReviewDialog(
 private fun ReviewContent(
     review: WorkspaceReview, workspace: WorkspaceService, store: SettingsStore,
     owner: me.rerere.rikkahub.core.data.model.Assistant, previewScope: kotlinx.coroutines.CoroutineScope,
+    autoSend: Boolean, setAutoSend: ((Boolean) -> Unit)?,
     onViewed: (WorkspaceReview) -> Unit, permitted: (WorkspaceReview) -> Boolean,
 ) {
     val installer = koinInject<ExtensionInstaller>()
@@ -133,6 +192,7 @@ private fun ReviewContent(
     var accepted by remember { mutableStateOf(false) }
     var upgrade by remember { mutableStateOf<PendingDataUpgrade?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var previewJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val warn = review.checked.level == CheckLevel.WARN
     fun dismiss() {
         if (!busy) scope.launch { workspace.decline(review) }
@@ -146,7 +206,7 @@ private fun ReviewContent(
         busy = true
         // A successful preview removes its own pending dialog before returning.
         val actionScope = if (trial == null && !review.install) previewScope else scope
-        actionScope.launch {
+        val job = actionScope.launch {
             try {
                 if (trial != null) {
                     val consent = TestConsent(review.id, copyRows, provider)
@@ -181,10 +241,28 @@ private fun ReviewContent(
                 toaster.show(context.getString(if (trial == null) R.string.extension_dev_review_expired else R.string.extension_trial_incomplete))
             } finally { busy = false }
         }
+        if (trial == null && !review.install) previewJob = job
+    }
+    if (busy && trial == null && !review.install) {
+        // The actual WebView stays in its own task. Leave this chat usable while it is parked.
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.extension_preview_running, review.index.rev),
+                modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = {
+                if (!workspace.resumePreview(review) { permitted(review) }) {
+                    toaster.show(context.getString(R.string.extension_dev_review_expired))
+                }
+            }) { Text(stringResource(R.string.extension_preview_resume)) }
+            TextButton(onClick = { previewJob?.cancel() }) { Text(stringResource(R.string.cancel)) }
+        }
+        return
     }
     val migration = upgrade
     if (migration != null) {
-        ExtensionDataUpgradeDialog(migration, installer) { upgrade = null }
+        ExtensionDataUpgradeDialog(migration, installer, onCancel = {
+            upgrade = null
+            dismiss()
+        }) { upgrade = null }
         return
     }
     val action = when {
@@ -245,6 +323,14 @@ private fun ReviewContent(
                                 else -> stringResource(R.string.extension_review_shared, id.split(':')[1])
                             }
                         }
+                        review.obsoleteHints[id]?.let { reason ->
+                            Text(stringResource(when (reason) {
+                                "TOOL_REMOVED" -> R.string.extension_obsolete_tool
+                                "FRONTEND_REMOVED" -> R.string.extension_obsolete_frontend
+                                "INPUT_SCHEMA_CHANGED" -> R.string.extension_obsolete_schema
+                                else -> R.string.extension_obsolete_assertion
+                            }), style = MaterialTheme.typography.bodySmall)
+                        }
                         review.differences[id]?.forEach { kind ->
                             Text(stringResource(when (kind) {
                                 CaseChange.INPUT -> R.string.extension_review_case_input
@@ -281,6 +367,8 @@ private fun ReviewContent(
                     }
                     ReviewChoice(stringResource(R.string.extension_dev_review_warn), accepted, !busy) { accepted = it }
                 }
+                if (setAutoSend != null) ReviewChoice(stringResource(R.string.extension_decision_auto),
+                    autoSend, !busy, setAutoSend)
                 if (busy) LinearProgressIndicator()
             }
         },
